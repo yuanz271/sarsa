@@ -13,6 +13,8 @@ Key invariants (see ``spec/02_multisession_pooling.md``):
 - A session-specific mask recovers distinct parameters across sessions.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from scipy.special import softmax
@@ -125,15 +127,22 @@ def test_stacking_equivalence_carry(q0):
 
     # Session 1 Q-end must equal the start of session 2's trajectory.
     np.testing.assert_allclose(qs_list[0][-1], qs_list[1][0], atol=1e-12)
-    # Concatenated log-probs match.
-    np.testing.assert_allclose(
-        np.concatenate(logprob_list, axis=0), logprob_cat, atol=1e-12
-    )
     # Final Q matches the continuous run's final Q.
     np.testing.assert_allclose(qs_list[1][-1], qs_cat[-1], atol=1e-12)
+    # Within-session log-probs match identically.
+    np.testing.assert_allclose(logprob_list[0], logprob_cat[: len(s1)], atol=1e-12)
+    np.testing.assert_allclose(
+        logprob_list[1][1:], logprob_cat[len(s1) + 1 :], atol=1e-12
+    )
+    # Across the session gap, session 2's first action uses post-gap Q_end[s1].
+    np.testing.assert_allclose(
+        logprob_list[1][0],
+        sarsa.action_logprob(params, qs_list[0][-1][*s2[0].s1]),
+        atol=1e-12,
+    )
 
 
-def test_pooled_loss_matches_concatenated_run(q0):
+def test_pooled_loss_matches_threaded_sessions(q0):
     rng = np.random.default_rng(2)
     s1 = make_session(rng, length=10)
     s2 = make_session(rng, length=14)
@@ -142,8 +151,11 @@ def test_pooled_loss_matches_concatenated_run(q0):
     pooled = ms.run_and_loss_subject(
         params, [s1, s2], q0, [True, True, True], gap_rule="carry", gap_decay=1.0
     )
-    continuous = sarsa.run_and_loss(params, s1 + s2, q0)
-    assert pooled == pytest.approx(continuous, abs=1e-12)
+    qs1, _, _ = sarsa.run(params, s1, q0)
+    loss1 = sarsa.run_and_loss(params, s1, q0)
+    loss2 = sarsa.run_and_loss(params, s2, qs1[-1])
+    expected = (len(s1) * loss1 + len(s2) * loss2) / (len(s1) + len(s2))
+    assert pooled == pytest.approx(expected, abs=1e-12)
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +240,65 @@ def test_empty_sessions_raises(q0, p0):
         ms.fit_subject([], q0=q0, p0=p0)
 
 
+@pytest.mark.parametrize("bad_decay", [-0.1, 1.5, np.nan, np.inf])
+def test_run_subject_rejects_invalid_gap_decay(q0, bad_decay):
+    rng = np.random.default_rng(7)
+    s1 = make_session(rng, length=5)
+    with pytest.raises(ValueError, match="gap_decay"):
+        ms.run_subject(
+            np.array([0.5, 3.0, 0.5]),
+            [s1],
+            q0,
+            [True, True, True],
+            gap_rule="decay",
+            gap_decay=bad_decay,
+        )
+
+
+def test_run_subject_rejects_empty_sessions(q0):
+    with pytest.raises(ValueError, match="sessions must be non-empty"):
+        ms.run_subject(np.array([0.5, 3.0, 0.5]), [], q0, [True, True, True])
+
+
+def test_fit_subject_warns_when_optimizer_fails_to_converge(monkeypatch, q0, p0):
+    rng = np.random.default_rng(8)
+    s1 = make_session(rng, length=5)
+
+    def fake_minimize(fun, x0, args, bounds, method):
+        return SimpleNamespace(
+            x=np.array(x0, copy=True),
+            fun=0.5,
+            success=False,
+            message="MAXITER",
+        )
+
+    monkeypatch.setattr(ms.optimize, "minimize", fake_minimize)
+
+    with pytest.warns(RuntimeWarning, match="Optimizer did not converge.*MAXITER"):
+        ms.fit_subject([s1], q0=q0, p0=p0)
+
+
+def test_fit_subject_rejects_out_of_bounds_trainable_p0(q0):
+    rng = np.random.default_rng(9)
+    s1 = make_session(rng, length=5)
+    with pytest.raises(ValueError, match=r"p0\["):
+        ms.fit_subject([s1], q0=q0, p0=np.array([-0.5, 5.0, 0.5]))
+
+
+def test_fit_subject_rejects_inverted_user_bounds(q0):
+    rng = np.random.default_rng(10)
+    s1 = make_session(rng, length=5)
+    p0 = np.array([0.4, 5.0, 0.5, 1.5])
+    with pytest.raises(ValueError, match="lower bound.*exceeds upper bound"):
+        ms.fit_subject(
+            [s1],
+            q0=q0,
+            p0=p0,
+            transition_reward_func=lambda u, s1, a1, s2: (s2, float(u[0])),
+            user_param_bounds=[(2.0, 1.0)],
+        )
+
+
 # ---------------------------------------------------------------------------
 # Generative recovery + model comparison
 # ---------------------------------------------------------------------------
@@ -273,15 +344,40 @@ def test_pooled_parameter_recovery():
     result = ms.fit_subject(
         sessions,
         q0=q0,
-        p0=np.array([0.2, 1.5, 0.0]),
+        p0=np.array([0.2, 1.5, sarsa.EPS]),
         share_mask=[True, True, True],
-        static_params=[None, None, 0.0],  # gamma fixed (bandit-like task)
+        static_params=[None, None, sarsa.EPS],  # gamma fixed near 0 (bandit-like task)
         fit_beta=True,
         gap_rule="reset",  # independent-episode sessions start from Q=0
     )
     alpha_hat, beta_hat = result.session_params[0][:2]
     assert alpha_hat == pytest.approx(alpha_true, abs=0.1)
     assert beta_hat == pytest.approx(beta_true, abs=0.7)
+
+
+def test_pooled_parameter_recovery_with_positive_gamma():
+    """Causal pre-update likelihood recovers (alpha, beta, gamma) without bias."""
+    rng = np.random.default_rng(42)
+    alpha_true, beta_true, gamma_true = 0.35, 3.0, 0.5
+    q0 = np.zeros((2, 2))
+    sessions = [
+        simulate_reward_learning_session(
+            rng, (alpha_true, beta_true, gamma_true), q0, 500
+        )
+        for _ in range(6)
+    ]
+    result = ms.fit_subject(
+        sessions,
+        q0=q0,
+        p0=np.array([0.2, 2.0, 0.3]),
+        share_mask=[True, True, True],
+        fit_beta=True,
+        gap_rule="reset",
+    )
+    alpha_hat, beta_hat, gamma_hat = result.session_params[0]
+    assert alpha_hat == pytest.approx(alpha_true, abs=0.08)
+    assert beta_hat == pytest.approx(beta_true, abs=0.5)
+    assert gamma_hat == pytest.approx(gamma_true, abs=0.1)
 
 
 def test_pooled_beats_per_session_by_bic():
@@ -299,8 +395,8 @@ def test_pooled_beats_per_session_by_bic():
         simulate_reward_learning_session(rng, (0.3, 2.5, 0.0), q0, 200)
         for _ in range(5)
     ]
-    static = [None, None, 0.0]
-    p0 = np.array([0.2, 1.5, 0.0])
+    static = [None, None, sarsa.EPS]
+    p0 = np.array([0.2, 1.5, sarsa.EPS])
     n_total = sum(len(s) for s in sessions)
 
     def bic(total_nll, k):
@@ -328,3 +424,98 @@ def test_pooled_beats_per_session_by_bic():
     per_session_bic = bic(per_session_nll, k=2 * len(sessions))
 
     assert pooled_bic < per_session_bic
+
+
+# ---------------------------------------------------------------------------
+# MAP priors and multi-start
+# ---------------------------------------------------------------------------
+
+
+def test_make_subject_prior_counts_shared_once_and_specific_per_session():
+    share_mask = [True, False, True]  # alpha, gamma shared; beta session-specific
+    n_sessions = 3
+    a_fn = sarsa.beta_logpdf(1.1, 1.1)
+    b_fn = sarsa.gamma_logpdf(1.2, 5.0)
+    g_fn = sarsa.beta_logpdf(1.0, 1.1)
+    prior = ms.make_subject_prior(
+        share_mask,
+        n_sessions,
+        alpha_prior=a_fn,
+        beta_prior=b_fn,
+        gamma_prior=g_fn,
+    )
+    # Layout: [alpha, gamma, beta_0, beta_1, beta_2]
+    full_vec = np.array([0.4, 0.6, 2.0, 3.5, 5.0])
+    expected = a_fn(0.4) + g_fn(0.6) + b_fn(2.0) + b_fn(3.5) + b_fn(5.0)
+    assert prior(full_vec) == pytest.approx(expected, abs=1e-12)
+
+
+def test_fit_subject_with_map_prior_and_multistart():
+    rng = np.random.default_rng(11)
+    q0 = np.zeros((2, 2))
+    sessions = [
+        simulate_reward_learning_session(rng, (0.35, 3.0, 0.5), q0, 120)
+        for _ in range(3)
+    ]
+    share_mask = [True, True, True]
+    prior = ms.make_subject_prior(
+        share_mask,
+        len(sessions),
+        alpha_prior=sarsa.beta_logpdf(1.1, 1.1),
+        beta_prior=sarsa.gamma_logpdf(1.2, 5.0),
+        gamma_prior=sarsa.beta_logpdf(1.0, 1.1),
+    )
+
+    res1 = ms.fit_subject(
+        sessions,
+        q0=q0,
+        p0=np.array([0.5, 2.0, 0.3]),
+        share_mask=share_mask,
+        fit_beta=True,
+        gap_rule="reset",
+        prior_logpdf=prior,
+        n_starts=3,
+        seed=0,
+    )
+    res2 = ms.fit_subject(
+        sessions,
+        q0=q0,
+        p0=np.array([0.5, 2.0, 0.3]),
+        share_mask=share_mask,
+        fit_beta=True,
+        gap_rule="reset",
+        prior_logpdf=prior,
+        n_starts=3,
+        seed=0,
+    )
+
+    np.testing.assert_allclose(res1.shared_params, res2.shared_params, atol=1e-12)
+    assert 0.0 < res1.shared_params[0] < 1.0
+    assert 0.0 < res1.shared_params[1] < sarsa.MAX_BETA
+    n_total = sum(len(s) for s in sessions)
+    expected_obj = (
+        ms.run_and_loss_subject(
+            res1.shared_params, sessions, q0, share_mask, gap_rule="reset"
+        )
+        - prior(res1.shared_params) / n_total
+    )
+    assert res1.loss == pytest.approx(expected_obj, abs=1e-10)
+
+
+def test_fit_subject_rejects_invalid_n_starts_and_p0_outside_prior_support(q0):
+    rng = np.random.default_rng(12)
+    s1 = make_session(rng, length=5)
+
+    def narrow_prior(vec):
+        return 0.0 if vec[0] <= 0.5 else -np.inf
+
+    with pytest.raises(ValueError, match="n_starts must be >= 1"):
+        ms.fit_subject([s1], q0=q0, p0=np.array([0.4, 5.0, 0.5]), n_starts=0)
+
+    with pytest.raises(ValueError, match="prior support"):
+        ms.fit_subject(
+            [s1],
+            q0=q0,
+            p0=np.array([0.6, 5.0, 0.5]),
+            prior_logpdf=narrow_prior,
+        )

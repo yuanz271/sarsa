@@ -34,9 +34,9 @@ $$\delta_t = r_{t+1} + \gamma \cdot Q(s_{t+1}, a_{t+1}) - Q(s_t, a_t)$$
 
 | Parameter | Symbol | Role | Bounds |
 |-----------|--------|------|--------|
-| Learning rate | α | Controls how fast Q-values update | (0, 1] |
-| Inverse temperature | β | Controls action selection determinism via softmax | [0, MAX_BETA] |
-| Discount factor | γ | Controls how much future rewards are valued | [0, 1) |
+| Learning rate | α | Controls how fast Q-values update | (0, 1) |
+| Inverse temperature | β | Controls action selection determinism via softmax | (0, MAX_BETA] |
+| Discount factor | γ | Controls how much future rewards are valued | (0, 1) |
 
 In the current implementation, these live in the **SARSA-owned parameter block**:
 
@@ -49,12 +49,10 @@ as a fixed policy hyperparameter by default. In practice, fitting usually target
 `alpha`, `gamma`, and any `user_params`, while `beta` is held at
 `sarsa.DEFAULT_POLICY_BETA` unless `fit_beta=True` is requested.
 
-The implementation excludes the degenerate, likelihood-flattening edge
-`alpha = 0` (no learning) via a small positive lower bound, and caps `beta` at
-`MAX_BETA` (= 20) to avoid the weakly-identified near-deterministic regime. The
-meaningful boundary cases `alpha = 1` (full TD step), `beta = 0` (uniform
-policy), and `gamma = 0` (myopic) are allowed; only exact `gamma = 1` is
-excluded, since that changes the generic discounted-return setup.
+The optimizer enforces strict open-interval bounds for `alpha` and `gamma` via
+`EPS` (`[EPS, 1 - EPS]`), a strictly positive lower bound `EPS` for `beta`, and
+a finite upper cap `MAX_BETA` (= 20) to avoid the weakly-identified
+near-deterministic regime.
 
 ## Policy
 
@@ -71,12 +69,20 @@ target is the learning dynamics rather than the action-selection temperature its
 ## Algorithm
 
 ```
-initialise Q(s, a) = 0 for all s, a
+initialise Q_0(s, a) = 0 for all s, a
 
-for each transition (s1, a1, r2, s2, a2):
-    delta = r2 + gamma * Q(s2, a2) - Q(s1, a1)
-    Q(s1, a1) = Q(s1, a1) + alpha * delta
+for each consecutive transition t = (s_t, a_t, r_{t+1}, s_{t+1}, a_{t+1}):
+    Q_policy = Q_0 if t == 0 else Q_{t-1}
+    log P(a_t | s_t) = log_softmax(beta * Q_policy(s_t, :))
+    delta_t = r_{t+1} + gamma * Q_t(s_{t+1}, a_{t+1}) - Q_t(s_t, a_t)
+    Q_{t+1}(s_t, a_t) = Q_t(s_t, a_t) + alpha * delta_t
 ```
+
+Because on-policy SARSA requires $a_{t+1}$ to compute $\delta_t$, an agent
+selects $a_{t+1}$ from pre-update $Q_t$ before updating $Q_t \to Q_{t+1}$.
+Scoring `a_t` ($t \ge 1$) under $Q_{t-1}$ preserves causal filtration
+measurability and proper likelihood normalization when states repeat
+($s_{t+1} = s_t$).
 
 ## On-policy vs off-policy
 

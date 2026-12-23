@@ -26,6 +26,7 @@ is reused unchanged per session, as is the parameter-subspace machinery
 """
 
 import logging
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -37,7 +38,12 @@ from .sarsa import (
     DEFAULT_POLICY_BETA,
     SARSA_PARAM_BOUNDS,
     Quintuple,
+    _evaluate_prior_penalty,
+    _generate_start_points,
+    _select_best_result,
+    _shrink_bounds_to_prior_support,
     _validate_quintuples,
+    beta_logpdf,
     cross_entropy,
     materialize_params,
     merge,
@@ -46,7 +52,9 @@ from .sarsa import (
     select_trainable_bounds,
     select_trainable_params,
     to_prob,
+    validate_bounds,
     validate_fixed_params_against_bounds,
+    validate_params_against_bounds,
     warn_if_sarsa_params_hit_bounds,
 )
 
@@ -179,17 +187,24 @@ def gather_session_params(
     return np.concatenate(parts) if parts else np.empty(0)
 
 
+def _validate_gap_config(gap_rule: str, gap_decay: float) -> None:
+    """Validate gap_rule and gap_decay domain [0, 1]."""
+    if gap_rule not in GAP_RULES:
+        raise ValueError(f"gap_rule must be one of {GAP_RULES}; got {gap_rule!r}")
+    if not np.isfinite(gap_decay) or not (0.0 <= gap_decay <= 1.0):
+        raise ValueError(f"gap_decay must lie in [0, 1]; got {gap_decay}")
+
+
 def _gap_transform(
     q_end: NDArray, q0: NDArray, gap_rule: str, gap_decay: float
 ) -> NDArray:
     """Transform Q at a session boundary according to ``gap_rule``."""
+    _validate_gap_config(gap_rule, gap_decay)
     if gap_rule == "carry":
         return q_end
     if gap_rule == "decay":
         return gap_decay * q_end
-    if gap_rule == "reset":
-        return q0.copy()
-    raise ValueError(f"gap_rule must be one of {GAP_RULES}; got {gap_rule!r}")
+    return q0.copy()
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +246,10 @@ def run_subject(
     tuple[list[NDArray], list[NDArray], list[NDArray]]
         Per-session ``(q_trajectories, log_probs, td_errors)``.
     """
+    sessions = list(sessions)
+    if len(sessions) == 0:
+        raise ValueError("sessions must be non-empty")
+    _validate_gap_config(gap_rule, gap_decay)
     thetas = scatter_session_params(full_vec, share_mask, len(sessions))
     q = q0
     qs_list: list[NDArray] = []
@@ -270,6 +289,62 @@ def run_and_loss_subject(
     return float(cross_entropy(logprob, actions))
 
 
+def make_subject_prior(
+    share_mask: Sequence[bool],
+    n_sessions: int,
+    *,
+    alpha_prior: Callable[[float], float] | None = beta_logpdf(1.1, 1.1),
+    beta_prior: Callable[[float], float] | None = None,
+    gamma_prior: Callable[[float], float] | None = beta_logpdf(1.1, 1.1),
+    user_priors: Sequence[Callable[[float], float] | None] = (),
+) -> Callable[[NDArray], float]:
+    """Build a pooled multi-session ``prior_logpdf`` aligned with ``share_mask``.
+
+    Each shared parameter contributes one prior term across the subject, and each
+    session-specific parameter contributes one prior term per session (avoiding
+    double-counting shared parameters).
+    """
+    if n_sessions < 1:
+        raise ValueError(f"n_sessions must be >= 1; got {n_sessions}")
+    base_priors: list[Callable[[float], float] | None] = [
+        alpha_prior,
+        beta_prior,
+        gamma_prior,
+        *user_priors,
+    ]
+    if len(share_mask) != len(base_priors):
+        raise ValueError(
+            "share_mask must match base prior count; "
+            f"got {len(share_mask)} and {len(base_priors)}"
+        )
+    shared_idx = _shared_indices(share_mask)
+    spec_idx = _spec_indices(share_mask)
+    expanded: list[Callable[[float], float] | None] = [
+        base_priors[i] for i in shared_idx
+    ]
+    for _ in range(n_sessions):
+        expanded.extend(base_priors[i] for i in spec_idx)
+
+    def _prior_logpdf(full_vec: NDArray) -> float:
+        vec = np.asarray(full_vec, dtype=float)
+        if vec.ndim != 1 or len(vec) != len(expanded):
+            raise ValueError(
+                "full_vec length must match expanded prior length; "
+                f"got {len(vec)} and expected {len(expanded)}"
+            )
+        total = 0.0
+        for val, fn in zip(vec, expanded):
+            if fn is None:
+                continue
+            lp = float(fn(float(val)))
+            if lp == -np.inf:
+                return -np.inf
+            total += lp
+        return total
+
+    return _prior_logpdf
+
+
 def _run_and_loss_subject_trainable(
     trainable_params: NDArray,
     static_params: Sequence[float | None],
@@ -279,17 +354,25 @@ def _run_and_loss_subject_trainable(
     gap_rule: str,
     gap_decay: float,
     transition_reward_func: Callable | None,
+    prior_logpdf: Callable[[NDArray], float] | None = None,
 ) -> float:
-    """Evaluate the pooled loss in the reduced trainable subspace."""
+    """Evaluate the pooled loss (optionally MAP-penalized) in the trainable subspace."""
     full_vec = materialize_params(trainable_params, static_params)
-    return run_and_loss_subject(
-        full_vec,
-        sessions,
-        q0,
-        share_mask,
-        gap_rule=gap_rule,
-        gap_decay=gap_decay,
-        transition_reward_func=transition_reward_func,
+    n_total = sum(len(s) for s in sessions)
+    penalty = _evaluate_prior_penalty(full_vec, prior_logpdf, n_total)
+    if not np.isfinite(penalty):
+        return penalty
+    return (
+        run_and_loss_subject(
+            full_vec,
+            sessions,
+            q0,
+            share_mask,
+            gap_rule=gap_rule,
+            gap_decay=gap_decay,
+            transition_reward_func=transition_reward_func,
+        )
+        + penalty
     )
 
 
@@ -377,6 +460,9 @@ def fit_subject(
     policy_beta: float = DEFAULT_POLICY_BETA,
     gap_rule: str = "carry",
     gap_decay: float = 1.0,
+    prior_logpdf: Callable[[NDArray], float] | None = None,
+    n_starts: int = 1,
+    seed: int | np.random.Generator | None = None,
 ) -> SubjectFitResult:
     """Fit pooled SARSA parameters across one subject's sessions.
 
@@ -414,6 +500,16 @@ def fit_subject(
     gap_decay : float, optional
         Fixed decay constant in ``[0, 1]`` used when ``gap_rule="decay"``.
         Never estimated.
+    prior_logpdf : Callable[[NDArray], float] or None, optional
+        Optional log-prior density ``log p(full_vec)`` evaluated on the flat
+        optimizer vector for MAP estimation (objective becomes
+        ``pooled_cross_entropy - prior_logpdf(full_vec) / N_total``). See
+        :func:`make_subject_prior`.
+    n_starts : int, optional
+        Number of optimization starts (default ``1``). Start ``0`` is always
+        ``p0``; additional starts are stratified across trainable bounds.
+    seed : int, numpy.random.Generator, or None, optional
+        Random seed or generator used for additional starts when ``n_starts > 1``.
 
     Returns
     -------
@@ -425,18 +521,17 @@ def fit_subject(
     ------
     ValueError
         For empty input, mask/length mismatches, invalid ``gap_rule`` /
-        ``gap_decay``, bound violations, or user parameters without a reward
-        callback.
+        ``gap_decay``, ``n_starts < 1``, bound violations, ``p0`` outside prior
+        support, or user parameters without a reward callback.
     """
     sessions = list(sessions)
     if len(sessions) == 0:
         raise ValueError("sessions must be non-empty")
+    if n_starts < 1:
+        raise ValueError(f"n_starts must be >= 1; got {n_starts}")
     n_sessions = len(sessions)
 
-    if gap_rule not in GAP_RULES:
-        raise ValueError(f"gap_rule must be one of {GAP_RULES}; got {gap_rule!r}")
-    if not np.isfinite(gap_decay) or not (0.0 <= gap_decay <= 1.0):
-        raise ValueError(f"gap_decay must lie in [0, 1]; got {gap_decay}")
+    _validate_gap_config(gap_rule, gap_decay)
 
     user_param_bounds = tuple(user_param_bounds)
     param_count = _N_CANONICAL + len(user_param_bounds)
@@ -457,6 +552,7 @@ def fit_subject(
         policy_beta=policy_beta,
     )
     base_bounds = list(SARSA_PARAM_BOUNDS) + list(user_param_bounds)
+    validate_bounds(base_bounds, label="bounds")
     validate_fixed_params_against_bounds(base_static, base_bounds)
 
     # Build full optimizer vector from per-session base p0, then expand layout.
@@ -468,40 +564,75 @@ def fit_subject(
     full_p0 = merge(full_p0, expanded_static)
     trainable_p0 = select_trainable_params(full_p0, expanded_static)
     trainable_bounds = select_trainable_bounds(expanded_bounds, expanded_static)
+    validate_params_against_bounds(trainable_p0, trainable_bounds, label="p0")
 
+    if prior_logpdf is not None:
+        init_lp = float(prior_logpdf(full_p0))
+        if not np.isfinite(init_lp):
+            raise ValueError(
+                f"p0 must lie inside finite prior support; got prior_logpdf={init_lp}"
+            )
+
+    n_total = sum(len(s) for s in sessions)
     if len(trainable_p0) == 0:
         full_params = full_p0
-        loss = run_and_loss_subject(
-            full_params,
-            sessions,
-            q0,
-            share_mask,
-            gap_rule=gap_rule,
-            gap_decay=gap_decay,
-            transition_reward_func=transition_reward_func,
-        )
-        logger.info("Optimizer skipped: all parameters fixed")
-    else:
-        res = optimize.minimize(
-            _run_and_loss_subject_trainable,
-            x0=trainable_p0,
-            args=(
-                expanded_static,
+        penalty = _evaluate_prior_penalty(full_params, prior_logpdf, n_total)
+        loss = (
+            run_and_loss_subject(
+                full_params,
                 sessions,
                 q0,
                 share_mask,
-                gap_rule,
-                gap_decay,
-                transition_reward_func,
-            ),
-            bounds=trainable_bounds,
-            method="L-BFGS-B",
+                gap_rule=gap_rule,
+                gap_decay=gap_decay,
+                transition_reward_func=transition_reward_func,
+            )
+            + penalty
         )
+        logger.info("Optimizer skipped: all parameters fixed")
+    else:
+        opt_bounds = _shrink_bounds_to_prior_support(
+            trainable_p0, trainable_bounds, expanded_static, prior_logpdf
+        )
+        rng = np.random.default_rng(seed)
+        starts = _generate_start_points(
+            trainable_p0, opt_bounds, n_starts, rng, expanded_static, prior_logpdf
+        )
+        base_args = (
+            expanded_static,
+            sessions,
+            q0,
+            share_mask,
+            gap_rule,
+            gap_decay,
+            transition_reward_func,
+        )
+        opt_args = base_args if prior_logpdf is None else (*base_args, prior_logpdf)
+        results = [
+            optimize.minimize(
+                _run_and_loss_subject_trainable,
+                x0=start,
+                args=opt_args,
+                bounds=opt_bounds,
+                method="L-BFGS-B",
+            )
+            for start in starts
+        ]
+        res = _select_best_result(results)
         loss = float(res.fun)
         full_params = materialize_params(res.x, expanded_static)
         logger.info(
-            "Optimizer finished: success=%s, message=%s", res.success, res.message
+            "Optimizer finished (%d start(s)): success=%s, message=%s",
+            len(starts),
+            res.success,
+            res.message,
         )
+        if not res.success:
+            warnings.warn(
+                f"Optimizer did not converge: {res.message}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     session_params = scatter_session_params(full_params, share_mask, n_sessions)
 

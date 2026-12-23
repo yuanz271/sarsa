@@ -4,11 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Fixed causal policy timing in `sarsa.run()`: for consecutive on-policy SARSA transitions, action `a_t` (`t >= 1`) is now scored under pre-update `Q_{t-1}` (and `a_0` under `Q_0`) rather than post-update `Q_t`, eliminating future-action leakage when states repeat (`s_t == s_{t-1}`) and restoring normalized conditional likelihoods and unbiased parameter recovery.
+- Replaced `np.nanmean` with `np.mean` in `cross_entropy()` and validated finiteness of `q0` and callback-returned rewards so corrupted/overflowed rollouts cannot be silently dropped from the loss.
+- Prevented premature overflow in `action_logprob()` by shifting action values before scaling by `beta` (with exact uniform short-circuit at `beta == 0`), and prevented catastrophic cancellation at `alpha == 1` and integer-dtype truncation in `update()`.
+- Emitted a `RuntimeWarning` in `fit()` and `fit_subject()` when L-BFGS-B terminates with `res.success == False`.
+- Added domain validation for trainable `p0`, `user_param_bounds` ordering/finiteness, `policy_beta <= MAX_BETA`, and `run_subject()` `gap_rule`/`gap_decay`/non-empty `sessions`; updated `EPS` description in `docs/manual.md`.
+
 ### Changed
-- Tightened canonical SARSA bounds to exclude degenerate, likelihood-flattening edges: `alpha` now uses a strictly positive lower bound (`alpha ∈ (0, 1]`, excluding the no-learning edge) and `beta` is capped by the new `MAX_BETA = 20` constant (`beta ∈ [0, MAX_BETA]`) to avoid the weakly-identified near-deterministic regime. `beta = 0` (uniform policy) and `gamma ∈ [0, 1)` (including the myopic `gamma = 0`) remain valid.
+- Tightened canonical SARSA bounds to strict open-interval interior boxes: `alpha ∈ (EPS, 1 - EPS)`, `beta ∈ (EPS, MAX_BETA]` (`MAX_BETA = 20`), and `gamma ∈ (EPS, 1 - EPS)` to exclude degenerate boundary edges under pure MLE as well as MAP.
 
 ### Added
 - Added `sarsa.multisession` for pooled multi-session fitting of a single subject: `fit_subject`, `run_subject`, `run_and_loss_subject`, and `SubjectFitResult`. A per-parameter `share_mask` selects which canonical/user parameters are shared across sessions versus session-specific; `Q` is threaded across session boundaries with a configurable gap rule (`carry`/`decay`/`reset`) and fixed `gap_decay`. The existing single-session `fit`/`run` are unchanged.
+- Added optional stratified multi-start optimization (`n_starts`, `seed`) and MAP estimation (`prior_logpdf`) to `sarsa.fit()` and `multisession.fit_subject()`, along with exact normalized prior builders `beta_logpdf`, `gamma_logpdf`, `normal_logpdf`, `make_sarsa_prior`, and `multisession.make_subject_prior`.
 
 ## [0.4.0] - 2026-04-13
 

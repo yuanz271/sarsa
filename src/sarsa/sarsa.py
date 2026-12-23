@@ -44,11 +44,11 @@ from enum import IntEnum
 import numpy as np
 from numpy.typing import NDArray
 from scipy import optimize
-from scipy.special import log_softmax
+from scipy.special import betaln, gammaln, log_softmax
 
 logger = logging.getLogger(__name__)
 
-EPS = 1e-8  # Small positive value for strict alpha > 0 / gamma < 1 handling
+EPS = 1e-8  # Small positive offset for strict open-interval canonical bounds
 BOUNDARY_WARNING_ATOL = 1e-8
 BOUNDARY_WARNING_RTOL = 1e-5
 # Conservative near-greedy default chosen from the bundled example sweep;
@@ -60,10 +60,10 @@ DEFAULT_POLICY_BETA = 5.0
 # This cap assumes Q-values are O(1); rescale for very different reward scales.
 MAX_BETA = 20.0
 SARSA_PARAM_BOUNDS = [
-    (EPS, 1.0),
-    (0.0, MAX_BETA),
-    (0.0, 1 - EPS),
-]  # alpha in (0, 1], beta in [0, MAX_BETA], gamma in [0, 1)
+    (EPS, 1.0 - EPS),
+    (EPS, MAX_BETA),
+    (EPS, 1.0 - EPS),
+]  # alpha in (0, 1), beta in (0, MAX_BETA], gamma in (0, 1)
 PARAM_BOUNDS = SARSA_PARAM_BOUNDS  # Backward-compatible alias
 
 
@@ -181,8 +181,16 @@ def action_logprob(sarsa_params: NDArray, v: NDArray) -> NDArray:
     NDArray
         Log-probabilities over the action set after softmaxing ``v`` by ``beta``.
     """
-    beta = sarsa_params[ParamIndex.beta]
-    return log_softmax(v * beta)
+    beta = float(sarsa_params[ParamIndex.beta])
+    v_arr = np.asarray(v, dtype=float)
+    if beta == 0.0:
+        return np.full(v_arr.shape, -np.log(v_arr.shape[-1]), dtype=float)
+    shift = (
+        np.max(v_arr, axis=-1, keepdims=True)
+        if beta > 0.0
+        else np.min(v_arr, axis=-1, keepdims=True)
+    )
+    return log_softmax((v_arr - shift) * beta, axis=-1)
 
 
 def to_prob(p: NDArray) -> NDArray:
@@ -217,7 +225,7 @@ def cross_entropy(inputs: NDArray, targets: NDArray) -> np.floating:
         Mean negative log-likelihood of the target actions.
     """
     ce = np.take_along_axis(inputs, np.expand_dims(targets, axis=1), axis=1)
-    return -np.nanmean(ce)
+    return -np.mean(ce)
 
 
 def merge(params: NDArray, static: Sequence[float | None]) -> NDArray:
@@ -327,12 +335,14 @@ def resolve_static_params(
             "static_params must match p0 length; "
             f"got {len(resolved)} and {param_count}"
         )
-    if not np.isfinite(policy_beta) or policy_beta < 0.0:
+    if not np.isfinite(policy_beta) or policy_beta < EPS:
         raise ValueError(
-            f"policy_beta must be finite and non-negative; got {policy_beta}"
+            f"policy_beta must be finite and >= EPS ({EPS}); got {policy_beta}"
         )
-
-    # ``beta = 0`` is valid and yields a uniform softmax policy.
+    if policy_beta > MAX_BETA:
+        raise ValueError(
+            f"policy_beta must be <= MAX_BETA ({MAX_BETA}); got {policy_beta}"
+        )
 
     beta_index = ParamIndex.beta
     if resolved[beta_index] is not None:
@@ -345,6 +355,46 @@ def resolve_static_params(
     elif not fit_beta:
         resolved[beta_index] = float(policy_beta)
     return resolved
+
+
+def validate_bounds(
+    bounds: Sequence[tuple[float | None, float | None]],
+    *,
+    label: str = "bounds",
+) -> None:
+    """Validate that box bounds are finite when given and ordered (lower <= upper)."""
+    for i, bound in enumerate(bounds):
+        lower, upper = bound
+        if lower is not None and not np.isfinite(lower):
+            raise ValueError(f"{label}[{i}] lower bound must be finite; got {lower}")
+        if upper is not None and not np.isfinite(upper):
+            raise ValueError(f"{label}[{i}] upper bound must be finite; got {upper}")
+        if lower is not None and upper is not None and lower > upper:
+            raise ValueError(
+                f"{label}[{i}] lower bound ({lower}) exceeds upper bound ({upper})"
+            )
+
+
+def validate_params_against_bounds(
+    params: Sequence[float] | NDArray,
+    bounds: Sequence[tuple[float | None, float | None]],
+    *,
+    label: str = "p0",
+) -> None:
+    """Validate parameter values are finite and satisfy inclusive box bounds."""
+    if len(params) != len(bounds):
+        raise ValueError(
+            f"{label} must match bounds length; got {len(params)} and {len(bounds)}"
+        )
+    for i, (value, bound) in enumerate(zip(params, bounds)):
+        value = float(value)
+        lower, upper = bound
+        if not np.isfinite(value):
+            raise ValueError(f"{label}[{i}] must be finite; got {value}")
+        if (lower is not None and value < lower) or (
+            upper is not None and value > upper
+        ):
+            raise ValueError(f"{label}[{i}]={value} violates bounds {bound}")
 
 
 def validate_fixed_params_against_bounds(
@@ -444,18 +494,21 @@ def update(sarsa_params: NDArray, quintuple: Quintuple, q: NDArray) -> tuple[NDA
         Temporal-difference error produced by the update.
     """
     # consequent reward transitioning from s1 to s2
-    alpha = sarsa_params[ParamIndex.alpha]
-    gamma = sarsa_params[ParamIndex.gamma]
-    q_new = q.copy()
+    alpha = float(sarsa_params[ParamIndex.alpha])
+    gamma = float(sarsa_params[ParamIndex.gamma])
+    q_new = np.array(q, dtype=float, copy=True)
     s1 = quintuple.s1
     a1 = quintuple.a1
     s2 = quintuple.s2
     a2 = quintuple.a2
     r = quintuple.r2
 
-    error = r + gamma * q[*s2, a2] - q[*s1, a1]  # TD error
+    q1 = float(q_new[*s1, a1])
+    target = float(r) + gamma * float(q_new[*s2, a2])
+    error = target - q1  # TD error
 
-    q_new[*s1, a1] = q[*s1, a1] + alpha * error  # Update
+    # Convex combination avoids catastrophic cancellation at alpha == 1.
+    q_new[*s1, a1] = (1.0 - alpha) * q1 + alpha * target
     return q_new, error
 
 
@@ -477,6 +530,8 @@ def _validate_quintuples(quintuples: Sequence[Quintuple], q0: NDArray) -> None:
     """
     if len(quintuples) == 0:
         raise ValueError("quintuples must be non-empty")
+    if not np.all(np.isfinite(q0)):
+        raise ValueError("q0 must contain only finite values")
     sample = quintuples[0]
     if sample.s1.ndim != 1 or sample.s2.ndim != 1:
         raise ValueError("state vectors must be length-k integer vectors")
@@ -536,7 +591,12 @@ def run(
     NDArray
         Trajectory of Q-functions, including the initial state (length ``T + 1``).
     NDArray
-        Log-probabilities per timestep for the actions taken.
+        Log-probabilities per timestep for ``quintuple.a1`` (shape ``(T, n_actions)``).
+        Assuming consecutive on-policy SARSA transitions
+        (``quintuples[t].(s1, a1) == quintuples[t - 1].(s2, a2)``), ``a_0`` is
+        scored under ``Q_0`` and each ``a_t`` for ``t >= 1`` is scored under
+        pre-update ``Q_{t - 1}`` so that ``logprob[t]`` never depends on ``a_t``
+        through the preceding TD update.
     NDArray
         Temporal-difference errors per timestep (length ``T``).
 
@@ -556,10 +616,14 @@ def run(
     qs = np.zeros((T + 1,) + q0.shape)
     error = np.zeros(T)
     q = qs[0] = q0
+    q_prev = q
     logprob = np.zeros((T, q0.shape[-1]))
     for t in range(T):
         quintuple = quintuples[t]
-        logprob[t] = action_logprob(sarsa_params, q[*quintuple.s1])
+        # Under on-policy SARSA, action a_t (for t >= 1) is also quintuples[t - 1].a2
+        # and must be selected before Q_{t - 1} -> Q_t can be updated; score a_t
+        # under pre-update Q_{t - 1} (and a_0 under Q_0) to preserve causality.
+        logprob[t] = action_logprob(sarsa_params, q_prev[*quintuple.s1])
         if transition_reward_func is None:
             if not np.isfinite(quintuple.r2):
                 raise ValueError(
@@ -574,11 +638,16 @@ def run(
                 quintuple.s2,
             )  # calculate stepwise net reward on the fly for user-defined extension parameters
             assert np.all(quintuple.s2 == s2)
+            if not np.isfinite(r2):
+                raise ValueError(
+                    "transition_reward_func must return a finite reward"
+                )
             # Reward depends on user-defined parameters; recompute each run while
             # avoiding in-place mutation so callers can safely reuse the original
             # quintuples.
             quintuple_with_reward = replace(quintuple, r2=r2)
             qs[t + 1], error[t] = update(sarsa_params, quintuple_with_reward, q)
+        q_prev = q
         q = qs[t + 1]
     return qs, logprob, error
 
@@ -616,16 +685,265 @@ def run_and_loss(
     return float(ce)
 
 
+def beta_logpdf(a: float, b: float) -> Callable[[float], float]:
+    """Build an exact normalized Beta(a, b) scalar log-density function.
+
+    Parameters
+    ----------
+    a, b : float
+        Strictly positive Beta shape parameters. Choosing ``a > 1`` and ``b > 1``
+        creates a log-barrier at both ``0`` and ``1``; ``a = 1, b > 1`` allows
+        ``0`` while barring ``1``.
+    """
+    a = float(a)
+    b = float(b)
+    if not np.isfinite(a) or not np.isfinite(b) or a <= 0.0 or b <= 0.0:
+        raise ValueError(f"Beta shape parameters must be finite and > 0; got ({a}, {b})")
+    norm = float(betaln(a, b))
+
+    def _logpdf(x: float) -> float:
+        x = float(x)
+        if not np.isfinite(x) or x < 0.0 or x > 1.0:
+            return -np.inf
+        t1 = 0.0 if a == 1.0 else (-np.inf if x == 0.0 else (a - 1.0) * float(np.log(x)))
+        t2 = (
+            0.0
+            if b == 1.0
+            else (-np.inf if x == 1.0 else (b - 1.0) * float(np.log1p(-x)))
+        )
+        return t1 + t2 - norm
+
+    return _logpdf
+
+
+def gamma_logpdf(shape: float, scale: float) -> Callable[[float], float]:
+    """Build an exact normalized Gamma(shape, scale) scalar log-density function.
+
+    Parameters
+    ----------
+    shape, scale : float
+        Strictly positive Gamma shape ``k`` and scale ``theta`` parameters.
+        Choosing ``shape > 1`` creates a log-barrier at ``0`` and an exponential
+        tail penalty as ``x -> +inf``.
+    """
+    shape = float(shape)
+    scale = float(scale)
+    if not np.isfinite(shape) or not np.isfinite(scale) or shape <= 0.0 or scale <= 0.0:
+        raise ValueError(
+            f"Gamma shape and scale must be finite and > 0; got ({shape}, {scale})"
+        )
+    norm = shape * float(np.log(scale)) + float(gammaln(shape))
+
+    def _logpdf(x: float) -> float:
+        x = float(x)
+        if not np.isfinite(x) or x < 0.0:
+            return -np.inf
+        t1 = (
+            0.0
+            if shape == 1.0
+            else (-np.inf if x == 0.0 else (shape - 1.0) * float(np.log(x)))
+        )
+        return t1 - x / scale - norm
+
+    return _logpdf
+
+
+def normal_logpdf(mean: float = 0.0, std: float = 1.0) -> Callable[[float], float]:
+    """Build an exact normalized Normal(mean, std) scalar log-density function."""
+    mean = float(mean)
+    std = float(std)
+    if not np.isfinite(mean) or not np.isfinite(std) or std <= 0.0:
+        raise ValueError(
+            f"Normal mean must be finite and std must be finite and > 0; got ({mean}, {std})"
+        )
+    norm = float(np.log(std * np.sqrt(2.0 * np.pi)))
+
+    def _logpdf(x: float) -> float:
+        x = float(x)
+        if not np.isfinite(x):
+            return -np.inf
+        z = (x - mean) / std
+        return -0.5 * z * z - norm
+
+    return _logpdf
+
+
+def make_sarsa_prior(
+    *,
+    alpha_prior: Callable[[float], float] | None = beta_logpdf(1.1, 1.1),
+    beta_prior: Callable[[float], float] | None = None,
+    gamma_prior: Callable[[float], float] | None = beta_logpdf(1.1, 1.1),
+    user_priors: Sequence[Callable[[float], float] | None] = (),
+) -> Callable[[NDArray], float]:
+    """Compose per-parameter scalar log-pdfs into a flat-vector ``prior_logpdf``.
+
+    Defaults apply weakly informative priors on the canonical learning parameters:
+    ``alpha ~ Beta(1.1, 1.1)`` and ``gamma ~ Beta(1.1, 1.1)`` (barring ``0`` and
+    ``1``), leaving ``beta`` flat because ``fit_beta=False`` by default. Pass
+    ``beta_prior=gamma_logpdf(...)`` when fitting ``beta``.
+    """
+    per_param: tuple[Callable[[float], float] | None, ...] = (
+        alpha_prior,
+        beta_prior,
+        gamma_prior,
+        *user_priors,
+    )
+
+    def _prior_logpdf(params: NDArray) -> float:
+        params_arr = np.asarray(params, dtype=float)
+        if params_arr.ndim != 1 or len(params_arr) != len(per_param):
+            raise ValueError(
+                "params length must match prior specification; "
+                f"got {len(params_arr)} and expected {len(per_param)}"
+            )
+        total = 0.0
+        for val, fn in zip(params_arr, per_param):
+            if fn is None:
+                continue
+            lp = float(fn(float(val)))
+            if lp == -np.inf:
+                return -np.inf
+            total += lp
+        return total
+
+    return _prior_logpdf
+
+
+def _evaluate_prior_penalty(
+    params: NDArray,
+    prior_logpdf: Callable[[NDArray], float] | None,
+    n_trials: int,
+) -> float:
+    """Return ``-prior_logpdf(params) / n_trials``, or ``0.0`` when no prior is set."""
+    if prior_logpdf is None:
+        return 0.0
+    lp = float(prior_logpdf(params))
+    if np.isnan(lp):
+        raise ValueError("prior_logpdf returned NaN")
+    if lp == -np.inf:
+        return float(np.inf)
+    if not np.isfinite(lp):
+        raise ValueError(f"prior_logpdf must return a finite value or -inf; got {lp}")
+    return -lp / float(n_trials)
+
+
+def _shrink_bounds_to_prior_support(
+    trainable_p0: NDArray,
+    trainable_bounds: Sequence[tuple[float | None, float | None]],
+    static_params: Sequence[float | None],
+    prior_logpdf: Callable[[NDArray], float] | None,
+) -> list[tuple[float | None, float | None]]:
+    """Nudge finite box endpoints inward by ``EPS`` if they fall outside prior support.
+
+    Prevents ``L-BFGS-B`` finite-difference evaluations at hard box edges from
+    hitting ``+inf`` (e.g. ``Beta(a>1, b>1)`` at ``1.0`` or ``Gamma(k>1)`` at ``0.0``).
+    """
+    bounds = list(trainable_bounds)
+    if prior_logpdf is None:
+        return bounds
+
+    adjusted: list[tuple[float | None, float | None]] = []
+    for j, (lower, upper) in enumerate(bounds):
+        new_lower, new_upper = lower, upper
+        if lower is not None:
+            probe = trainable_p0.copy()
+            probe[j] = lower
+            if not np.isfinite(float(prior_logpdf(materialize_params(probe, static_params)))):
+                candidate = lower + EPS
+                if upper is None or candidate < upper:
+                    new_lower = candidate
+        if upper is not None:
+            probe = trainable_p0.copy()
+            probe[j] = upper
+            if not np.isfinite(float(prior_logpdf(materialize_params(probe, static_params)))):
+                candidate = upper - EPS
+                if new_lower is None or candidate > new_lower:
+                    new_upper = candidate
+        adjusted.append((new_lower, new_upper))
+    return adjusted
+
+
+def _generate_start_points(
+    trainable_p0: NDArray,
+    trainable_bounds: Sequence[tuple[float | None, float | None]],
+    n_starts: int,
+    rng: np.random.Generator,
+    static_params: Sequence[float | None] | None = None,
+    prior_logpdf: Callable[[NDArray], float] | None = None,
+) -> list[NDArray]:
+    """Generate ``n_starts`` initial points with ``trainable_p0`` first.
+
+    Additional starts use Latin-hypercube stratification across each trainable
+    coordinate so multi-start runs cover low, mid, and high regimes without
+    clumping.
+    """
+    starts: list[NDArray] = [trainable_p0.copy()]
+    extra = n_starts - 1
+    if extra <= 0:
+        return starts
+
+    dim = len(trainable_p0)
+    strata = np.empty((extra, dim), dtype=float)
+    for j in range(dim):
+        perm = rng.permutation(extra)
+        strata[:, j] = (perm + rng.random(extra)) / float(extra)
+
+    for k in range(extra):
+        x = np.empty(dim, dtype=float)
+        for j, (lower, upper) in enumerate(trainable_bounds):
+            u = float(strata[k, j])
+            if lower is not None and upper is not None:
+                span = upper - lower
+                margin = min(1e-3 * span, 1e-2) if span > 2.0 * EPS else 0.0
+                lo = lower + margin
+                hi = upper - margin
+                x[j] = lo + u * (hi - lo)
+            elif lower is not None:
+                scale = max(abs(float(trainable_p0[j]) - lower), 1.0)
+                x[j] = lower + scale * float(np.exp(-1.5 + 3.0 * u))
+            elif upper is not None:
+                scale = max(abs(upper - float(trainable_p0[j])), 1.0)
+                x[j] = upper - scale * float(np.exp(-1.5 + 3.0 * u))
+            else:
+                scale = max(abs(float(trainable_p0[j])), 1.0)
+                x[j] = float(trainable_p0[j]) + scale * (-2.0 + 4.0 * u)
+
+        if prior_logpdf is not None and static_params is not None:
+            # Ensure generated start lies inside prior support; pull toward p0 if not.
+            for _ in range(10):
+                lp = float(prior_logpdf(materialize_params(x, static_params)))
+                if np.isfinite(lp):
+                    break
+                x = 0.5 * (x + trainable_p0)
+        starts.append(x)
+    return starts
+
+
+def _select_best_result(results: Sequence[optimize.OptimizeResult]) -> optimize.OptimizeResult:
+    """Select the lowest finite-loss result (preferring converged runs on ties)."""
+
+    def _sort_key(res: optimize.OptimizeResult) -> tuple[int, float, int]:
+        fun = float(res.fun)
+        is_nonfinite = 0 if np.isfinite(fun) else 1
+        return (is_nonfinite, fun if np.isfinite(fun) else float("inf"), 0 if res.success else 1)
+
+    return min(results, key=_sort_key)
+
+
 def run_and_loss_trainable(
     trainable_params: NDArray,
     static_params: Sequence[float | None],
     quintuples: Sequence[Quintuple],
     q0: NDArray,
     transition_reward_func: Callable | None = None,
+    prior_logpdf: Callable[[NDArray], float] | None = None,
 ) -> float:
-    """Evaluate loss in the reduced trainable subspace only."""
+    """Evaluate loss (optionally MAP-penalized) in the reduced trainable subspace."""
     params = materialize_params(trainable_params, static_params)
-    return run_and_loss(params, quintuples, q0, transition_reward_func)
+    penalty = _evaluate_prior_penalty(params, prior_logpdf, len(quintuples))
+    if not np.isfinite(penalty):
+        return penalty
+    return run_and_loss(params, quintuples, q0, transition_reward_func) + penalty
 
 
 def fit(
@@ -639,6 +957,9 @@ def fit(
     custom_param_bounds: Sequence[tuple[float | None, float | None]] | None = None,
     fit_beta: bool = False,
     policy_beta: float = DEFAULT_POLICY_BETA,
+    prior_logpdf: Callable[[NDArray], float] | None = None,
+    n_starts: int = 1,
+    seed: int | np.random.Generator | None = None,
 ) -> tuple[NDArray, float, NDArray, NDArray]:
     """Optimise SARSA parameters against observed quintuples.
 
@@ -671,16 +992,29 @@ def fit(
         If ``True``, beta remains a trainable parameter unless explicitly fixed in
         ``static_params``.
     policy_beta : float, optional
-        Fixed beta value used when ``fit_beta=False`` and ``static_params`` does
-        not already provide a beta value. ``beta = 0`` is valid and yields a
-        uniform policy.
+        Fixed beta value in ``[EPS, MAX_BETA]`` used when ``fit_beta=False`` and
+        ``static_params`` does not already provide a beta value.
+    prior_logpdf : Callable[[NDArray], float] or None, optional
+        Optional log-prior density ``log p(params)`` evaluated on the full flat
+        parameter vector for MAP estimation. When provided, the optimizer minimizes
+        ``mean_cross_entropy - prior_logpdf(params) / len(quintuples)``. See
+        :func:`make_sarsa_prior`, :func:`beta_logpdf`, :func:`gamma_logpdf`, and
+        :func:`normal_logpdf`.
+    n_starts : int, optional
+        Number of optimization starts (default ``1``). Start ``0`` is always ``p0``;
+        additional starts are stratified across the trainable parameter bounds to
+        reduce the risk of stopping in an inferior edge local minimum.
+    seed : int, numpy.random.Generator, or None, optional
+        Random seed or generator used to sample additional starts when
+        ``n_starts > 1``.
 
     Returns
     -------
     NDArray
         Optimised parameter vector with static overrides applied.
     float
-        Final loss value returned by the optimiser.
+        Final objective value returned by the optimiser (mean cross-entropy for
+        MLE, or ``mean_cross_entropy - prior_logpdf(params) / T`` for MAP).
     NDArray
         Trajectory of Q-functions over the rollout.
     NDArray
@@ -693,18 +1027,20 @@ def fit(
         inconsistent next-state, or if logprob/action lengths mismatch.
     ValueError
         If quintuples are empty, indices are incompatible with ``q0``, parameter lengths
-        are inconsistent, explicit fixed parameters violate bounds, policy beta is
-        invalid, or user-defined parameters are requested without a reward callback.
+        are inconsistent, explicit fixed parameters or trainable ``p0`` violate bounds,
+        ``policy_beta`` is invalid, ``n_starts < 1``, ``p0`` lies outside prior support,
+        or user-defined parameters are requested without a reward callback.
 
     Notes
     -----
-    The underlying ``scipy.optimize.minimize`` may fail to converge.  Check the
-    log output (INFO level) for the optimizer success flag and message.  A
-    ``UserWarning`` is emitted when trainable canonical SARSA parameters land on
-    active bounds, since this often indicates weak identifiability or conditioning
-    issues.
+    A ``RuntimeWarning`` is emitted if the selected optimizer run fails to
+    converge. A ``UserWarning`` is emitted when trainable canonical SARSA
+    parameters land on active bounds, since this often indicates weak
+    identifiability or conditioning issues.
     """
     p0 = np.asarray(p0, dtype=float)
+    if n_starts < 1:
+        raise ValueError(f"n_starts must be >= 1; got {n_starts}")
     if custom_param_bounds is not None:
         if len(user_param_bounds) != 0:
             raise ValueError(
@@ -736,29 +1072,64 @@ def fit(
 
     _validate_quintuples(quintuples, q0)
     full_bounds = SARSA_PARAM_BOUNDS + list(user_param_bounds)
+    validate_bounds(full_bounds, label="bounds")
     validate_fixed_params_against_bounds(static_params, full_bounds)
     full_p0 = merge(p0, static_params)
     trainable_p0 = select_trainable_params(full_p0, static_params)
     trainable_bounds = select_trainable_bounds(full_bounds, static_params)
+    validate_params_against_bounds(trainable_p0, trainable_bounds, label="p0")
+
+    if prior_logpdf is not None:
+        init_lp = float(prior_logpdf(full_p0))
+        if not np.isfinite(init_lp):
+            raise ValueError(
+                f"p0 must lie inside finite prior support; got prior_logpdf={init_lp}"
+            )
 
     if len(trainable_p0) == 0:
         params = full_p0
-        loss = float(run_and_loss(params, quintuples, q0, transition_reward_func))
+        penalty = _evaluate_prior_penalty(params, prior_logpdf, len(quintuples))
+        loss = float(run_and_loss(params, quintuples, q0, transition_reward_func) + penalty)
         logger.info("Optimizer skipped: all parameters fixed")
     else:
-        res = optimize.minimize(
-            run_and_loss_trainable,
-            x0=trainable_p0,
-            args=(static_params, quintuples, q0, transition_reward_func),
-            bounds=trainable_bounds,
-            method="L-BFGS-B",
+        opt_bounds = _shrink_bounds_to_prior_support(
+            trainable_p0, trainable_bounds, static_params, prior_logpdf
         )
+        rng = np.random.default_rng(seed)
+        starts = _generate_start_points(
+            trainable_p0, opt_bounds, n_starts, rng, static_params, prior_logpdf
+        )
+        opt_args = (
+            (static_params, quintuples, q0, transition_reward_func)
+            if prior_logpdf is None
+            else (static_params, quintuples, q0, transition_reward_func, prior_logpdf)
+        )
+        results = [
+            optimize.minimize(
+                run_and_loss_trainable,
+                x0=start,
+                args=opt_args,
+                bounds=opt_bounds,
+                method="L-BFGS-B",
+            )
+            for start in starts
+        ]
+        res = _select_best_result(results)
 
         loss = float(res.fun)
         params = materialize_params(res.x, static_params)
         logger.info(
-            "Optimizer finished: success=%s, message=%s", res.success, res.message
+            "Optimizer finished (%d start(s)): success=%s, message=%s",
+            len(starts),
+            res.success,
+            res.message,
         )
+        if not res.success:
+            warnings.warn(
+                f"Optimizer did not converge: {res.message}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     warn_if_sarsa_params_hit_bounds(
         params[: len(SARSA_PARAM_BOUNDS)],
