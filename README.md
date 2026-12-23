@@ -7,7 +7,7 @@ SARSA toolkit for fitting behavioural datasets and running reproducible experime
 ### Install latest release
 
 ```bash
-pip install git+https://github.com/yuanz271/sarsa.git@v0.4.0
+pip install git+https://github.com/yuanz271/sarsa.git@v0.5.0
 ```
 
 ### Install development version
