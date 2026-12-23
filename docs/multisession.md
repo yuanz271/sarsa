@@ -124,6 +124,9 @@ ms.fit_subject(
     policy_beta=sarsa.DEFAULT_POLICY_BETA,
     gap_rule="carry",
     gap_decay=1.0,
+    prior_logpdf=None,
+    n_starts=1,
+    seed=None,
 ) -> SubjectFitResult
 ```
 
@@ -131,7 +134,10 @@ ms.fit_subject(
 `(n_sessions, P)` array of per-session base vectors. `static_params`,
 `fit_beta`, and `policy_beta` apply at the base-parameter level: a fixed shared
 parameter fixes its single value; a fixed session-specific parameter is
-broadcast to all sessions.
+broadcast to all sessions. Set `n_starts > 1` (with `seed`) for stratified
+multi-start optimization, and pass `prior_logpdf=ms.make_subject_prior(...)`
+for MAP estimation (one prior term per shared parameter and one per
+session-specific parameter).
 
 ### `run_subject`
 

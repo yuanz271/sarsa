@@ -79,17 +79,15 @@ modeling default, not a universal constant, and rerun a sensitivity sweep for
 materially different tasks or reward scales.
 
 Canonical parameter domains:
-- `alpha ∈ (0, 1]`
-- `beta ∈ [0, MAX_BETA]` (`MAX_BETA = 20`)
-- `gamma ∈ [0, 1)`
+- `alpha ∈ (0, 1)` (`[EPS, 1 - EPS]`)
+- `beta ∈ (0, MAX_BETA]` (`[EPS, MAX_BETA]`, `MAX_BETA = 20`)
+- `gamma ∈ (0, 1)` (`[EPS, 1 - EPS]`)
 
-The degenerate edge `alpha = 0` (no learning) is excluded via a small positive
-lower bound `EPS`; `alpha = 1` (full TD replacement) is allowed. `beta` is
-capped at `MAX_BETA` to avoid the weakly-identified near-deterministic regime,
-while `beta = 0` (uniform policy) remains valid. `gamma = 0` (myopic) is valid
-and exact `gamma = 1` is excluded through the optimizer bound `1 - EPS`. `fit()`
-warns when trainable canonical SARSA parameters land on active bounds, since
-that often signals weak identifiability or conditioning.
+Boundary edges (`alpha ∈ {0, 1}`, `beta = 0`, `gamma ∈ {0, 1}`) are excluded via
+`EPS` (`1e-8`), and `beta` is capped at `MAX_BETA` to avoid the weakly-identified
+near-deterministic regime. `fit()` warns when trainable canonical SARSA
+parameters land on active bounds, since that often signals weak identifiability
+or conditioning.
 
 ---
 
@@ -186,6 +184,9 @@ sarsa.fit(
     custom_param_bounds=None,
     fit_beta=False,
     policy_beta=sarsa.DEFAULT_POLICY_BETA,
+    prior_logpdf=None,
+    n_starts=1,
+    seed=None,
 ) -> tuple[NDArray, float, NDArray, NDArray]
 ```
 
@@ -204,6 +205,9 @@ Optimise SARSA parameters against observed quintuples using `scipy.optimize.mini
 | `custom_param_bounds` | `Sequence[tuple] \| None` | `None` | Deprecated alias for `user_param_bounds` |
 | `fit_beta` | `bool` | `False` | If `False`, keep beta fixed as a policy hyperparameter; if `True`, optimize beta unless `static_params` already fixes it |
 | `policy_beta` | `float` | `sarsa.DEFAULT_POLICY_BETA` | Fixed beta value used when `fit_beta=False` and beta is not already fixed in `static_params` |
+| `prior_logpdf` | `Callable[[NDArray], float] \| None` | `None` | Optional log-prior density `log p(params)` for MAP estimation (minimizes `mean_cross_entropy - prior_logpdf(params) / T`). See `make_sarsa_prior`, `beta_logpdf`, `gamma_logpdf`, `normal_logpdf` |
+| `n_starts` | `int` | `1` | Number of L-BFGS-B starts; start `0` is `p0` and additional starts use Latin-hypercube stratification across trainable bounds |
+| `seed` | `int \| np.random.Generator \| None` | `None` | Random seed or generator for additional starts when `n_starts > 1` |
 
 **Returns:**
 
@@ -214,13 +218,13 @@ Optimise SARSA parameters against observed quintuples using `scipy.optimize.mini
 | 2 | `NDArray` | Q-trajectory; shape `(T+1, *state_dims, n_actions)` |
 | 3 | `NDArray` | Action probabilities; shape `(T, n_actions)` |
 
-**Raises:** `ValueError` if parameter lengths are inconsistent, both bounds names are supplied, explicit fixed parameters violate bounds, `policy_beta` is invalid, or user-defined parameters are requested without a reward callback.
+**Raises:** `ValueError` if parameter lengths are inconsistent, both bounds names are supplied, `q0` or trainable `p0` contains non-finite values, trainable `p0` or explicit fixed parameters violate bounds, bounds are inverted (`lower > upper`), `policy_beta` is outside `[EPS, MAX_BETA]`, `n_starts < 1`, `p0` lies outside prior support, or user-defined parameters are requested without a reward callback.
 
 **Optimization note:** `fit()` removes fixed parameters from the optimization
 subspace before calling SciPy and uses `L-BFGS-B` explicitly for bounded
-optimization. SciPy bounds are inclusive (`lb <= x <= ub`), so the meaningful
-edge cases above are allowed directly; only exact `gamma = 1` stays excluded via
-`1 - EPS`.
+optimization. SciPy bounds are inclusive (`lb <= x <= ub`), so open-interval
+canonical endpoints are enforced via `EPS` and `1 - EPS`. A `RuntimeWarning` is
+emitted if L-BFGS-B finishes with `res.success == False`.
 
 ---
 
@@ -241,6 +245,7 @@ Execute SARSA forward pass over a sequence of quintuples.
 - `params` is always a flat vector
 - internally it is split into `(sarsa_params, user_params)`
 - `transition_reward_func`, when provided, receives only `user_params`
+- assumes consecutive transitions within a session (`quintuples[t].(s1, a1) == quintuples[t - 1].(s2, a2)`): scores `a_0` under `Q_0` and each `a_t` (`t >= 1`) under pre-update `Q_{t - 1}` so that `logprob[t]` does not leak `a_t` through the preceding TD update
 
 **Returns:**
 
@@ -313,6 +318,29 @@ Convert log-probabilities to probabilities via `exp`.
 
 ---
 
+### `make_sarsa_prior` / scalar log-pdfs
+
+```python
+sarsa.beta_logpdf(a, b) -> Callable[[float], float]
+sarsa.gamma_logpdf(shape, scale) -> Callable[[float], float]
+sarsa.normal_logpdf(mean=0.0, std=1.0) -> Callable[[float], float]
+sarsa.make_sarsa_prior(
+    *,
+    alpha_prior=sarsa.beta_logpdf(1.1, 1.1),
+    beta_prior=None,
+    gamma_prior=sarsa.beta_logpdf(1.1, 1.1),
+    user_priors=(),
+) -> Callable[[NDArray], float]
+```
+
+Exact normalized scalar log-density builders and flat-vector composer for MAP
+estimation in `fit()`. When a prior has open-interval support (e.g.
+`Beta(a>1, b>1)` on `(0, 1)` or `Gamma(k>1)` on `(0, inf)`), `fit()` nudges
+non-supported box endpoints inward by `EPS` so finite-difference gradients
+stay finite.
+
+---
+
 ### `merge`
 
 ```python
@@ -328,8 +356,8 @@ Used internally to enforce `static_params` during optimisation.
 
 | Name | Value | Description |
 |------|-------|-------------|
-| `EPS` | `1e-8` | Small positive value used to keep the gamma upper bound strictly below `1` |
+| `EPS` | `1e-8` | Small positive offset enforcing open-interval canonical bounds (`(EPS, 1 - EPS)` for `alpha`/`gamma`, `>= EPS` for `beta`) |
 | `DEFAULT_POLICY_BETA` | `5.0` | Default fixed beta used by `fit()` when `fit_beta=False`; chosen as a conservative large-yet-stable value on the bundled example session |
 | `MAX_BETA` | `20.0` | Finite cap on the inverse temperature; very large `beta` is weakly identified and destabilizes fits |
-| `SARSA_PARAM_BOUNDS` | `[(EPS, 1.0), (0.0, MAX_BETA), (0.0, 1-EPS)]` | Preferred bounds for the canonical SARSA block: `alpha ∈ (0, 1]`, `beta ∈ [0, MAX_BETA]`, `gamma ∈ [0, 1)` |
+| `SARSA_PARAM_BOUNDS` | `[(EPS, 1 - EPS), (EPS, MAX_BETA), (EPS, 1 - EPS)]` | Preferred bounds for the canonical SARSA block: `alpha ∈ (0, 1)`, `beta ∈ (0, MAX_BETA]`, `gamma ∈ (0, 1)` |
 | `PARAM_BOUNDS` | alias of `SARSA_PARAM_BOUNDS` | Backward-compatible alias |

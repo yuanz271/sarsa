@@ -352,9 +352,9 @@ class TestParameterPacking:
 class TestSarsaParameterBounds:
     def test_canonical_bounds_match_edge_safe_domains(self):
         assert sarsa.SARSA_PARAM_BOUNDS == [
-            (sarsa.EPS, 1.0),
-            (0.0, sarsa.MAX_BETA),
-            (0.0, 1.0 - sarsa.EPS),
+            (sarsa.EPS, 1.0 - sarsa.EPS),
+            (sarsa.EPS, sarsa.MAX_BETA),
+            (sarsa.EPS, 1.0 - sarsa.EPS),
         ]
 
     def test_update_allows_alpha_zero_without_learning(self):
@@ -391,6 +391,46 @@ class TestSarsaParameterBounds:
         )
 
         assert np.allclose(sarsa.to_prob(logprob), np.full(3, 1 / 3))
+
+    def test_action_logprob_avoids_overflow_on_large_shifted_values(self):
+        logprob = sarsa.action_logprob(
+            np.array([0.5, 5.0, 0.5]),
+            np.array([1e308, 1e308 - 1.0]),
+        )
+
+        assert np.all(np.isfinite(logprob))
+        np.testing.assert_allclose(logprob, np.full(2, -np.log(2.0)))
+
+    def test_action_logprob_beta_zero_handles_inf_values(self):
+        logprob = sarsa.action_logprob(
+            np.array([0.5, 0.0, 0.5]),
+            np.array([np.inf, 0.0]),
+        )
+
+        np.testing.assert_allclose(logprob, np.full(2, -np.log(2.0)))
+
+    def test_cross_entropy_propagates_nan_instead_of_dropping(self):
+        inputs = np.array([[-0.5, -0.5], [np.nan, -1.0]])
+        targets = np.array([0, 0], dtype=int)
+
+        assert np.isnan(sarsa.cross_entropy(inputs, targets))
+
+    def test_update_avoids_cancellation_at_alpha_one(self):
+        quintuple = make_toy_quintuples(reward=1.0)[0]
+        q0 = np.array([[1e16, 0.0]])
+
+        q_new, _ = sarsa.update(np.array([1.0, 1.0, 0.0]), quintuple, q0)
+
+        assert q_new[0, 0] == pytest.approx(1.0)
+
+    def test_update_preserves_float_precision_for_int_q_table(self):
+        quintuple = make_toy_quintuples(reward=1.0)[0]
+        q0 = np.zeros((1, 2), dtype=int)
+
+        q_new, _ = sarsa.update(np.array([0.5, 1.0, 0.0]), quintuple, q0)
+
+        assert np.issubdtype(q_new.dtype, np.floating)
+        assert q_new[0, 0] == pytest.approx(0.5)
 
 
 class TestSarsaFit:
@@ -516,6 +556,88 @@ class TestSarsaRun:
         with pytest.raises(ValueError, match="finite observed rewards"):
             sarsa.run(params, quintuples, q0)
 
+    @pytest.mark.parametrize("bad_reward", [np.nan, np.inf, -np.inf])
+    def test_run_rejects_non_finite_callback_reward(self, bad_reward):
+        quintuples = make_toy_quintuples(reward=np.nan)
+        q0 = np.zeros((1, 2))
+        params = sarsa.concat_params(np.array([1.0, 1.0, 0.0]), np.array([1.0]))
+
+        def bad_cb(user_params, s1, a1, s2):
+            return s2, bad_reward
+
+        with pytest.raises(ValueError, match="finite reward"):
+            sarsa.run(params, quintuples, q0, bad_cb)
+
+    @pytest.mark.parametrize("bad_q", [np.nan, np.inf])
+    def test_run_rejects_non_finite_q0(self, bad_q):
+        quintuples = make_toy_quintuples(reward=1.0)
+        q0 = np.array([[bad_q, 0.0]])
+        params = np.array([1.0, 1.0, 0.0])
+
+        with pytest.raises(ValueError, match="q0 must contain only finite"):
+            sarsa.run(params, quintuples, q0)
+
+    def test_run_scores_actions_using_pre_update_q_for_causal_sarsa(self):
+        quintuples = [
+            sarsa.Quintuple(
+                s1=np.array([0], dtype=int),
+                a1=0,
+                r2=2.0,
+                s2=np.array([0], dtype=int),
+                a2=1,
+            ),
+            sarsa.Quintuple(
+                s1=np.array([0], dtype=int),
+                a1=1,
+                r2=-1.0,
+                s2=np.array([0], dtype=int),
+                a2=0,
+            ),
+            sarsa.Quintuple(
+                s1=np.array([0], dtype=int),
+                a1=0,
+                r2=0.5,
+                s2=np.array([0], dtype=int),
+                a2=0,
+            ),
+        ]
+        q0 = np.array([[1.0, 0.0]])
+        params = np.array([0.5, 3.0, 0.8])
+
+        qs, logprob, _ = sarsa.run(params, quintuples, q0)
+
+        # a_0 uses Q_0; each subsequent a_t uses pre-update Q_{t-1}.
+        np.testing.assert_allclose(logprob[0], sarsa.action_logprob(params, qs[0, 0]))
+        np.testing.assert_allclose(logprob[1], sarsa.action_logprob(params, qs[0, 0]))
+        np.testing.assert_allclose(logprob[2], sarsa.action_logprob(params, qs[1, 0]))
+
+    def test_run_conditional_action_probs_normalize_with_repeated_state_and_gamma(self):
+        q0 = np.array([[1.0, 0.0]])
+        params = np.array([1.0, 5.0, 0.9])
+
+        assigned = []
+        for a1 in (0, 1):
+            quintuples = [
+                sarsa.Quintuple(
+                    s1=np.array([0], dtype=int),
+                    a1=0,
+                    r2=0.0,
+                    s2=np.array([0], dtype=int),
+                    a2=a1,
+                ),
+                sarsa.Quintuple(
+                    s1=np.array([0], dtype=int),
+                    a1=a1,
+                    r2=0.0,
+                    s2=np.array([0], dtype=int),
+                    a2=0,
+                ),
+            ]
+            _, logprob, _ = sarsa.run(params, quintuples, q0)
+            assigned.append(float(np.exp(logprob[1, a1])))
+
+        assert sum(assigned) == pytest.approx(1.0, abs=1e-12)
+
 
 class TestSarsaFitVanilla:
     def test_fit_completes_without_reward_callback(self):
@@ -635,34 +757,14 @@ class TestSarsaFitOptimization:
         assert q_trajectory.shape == (len(quintuples) + 1, 1, 2)
         assert action_prob.shape == (len(quintuples), 2)
 
-    def test_fit_accepts_zero_policy_beta(self, monkeypatch):
-        quintuples = make_toy_quintuples(reward=1.0)
-        q0 = np.zeros((1, 2))
-        p0 = np.array([0.25, 0.75, 0.5])
-        captured = {}
-
-        def fake_minimize(fun, x0, args, bounds, method):
-            captured["bounds"] = list(bounds)
-            return SimpleNamespace(x=np.array(x0, copy=True), fun=0.0, success=True, message="ok")
-
-        monkeypatch.setattr(sarsa.optimize, "minimize", fake_minimize)
-
-        params, loss, _, _ = sarsa.fit(quintuples, q0, p0, policy_beta=0.0)
-
-        assert captured["bounds"] == [
-            sarsa.SARSA_PARAM_BOUNDS[sarsa.ParamIndex.alpha],
-            sarsa.SARSA_PARAM_BOUNDS[sarsa.ParamIndex.gamma],
-        ]
-        assert loss == pytest.approx(0.0)
-        assert params[sarsa.ParamIndex.beta] == pytest.approx(0.0)
-
-    def test_fit_rejects_negative_policy_beta(self):
+    @pytest.mark.parametrize("bad_beta", [0.0, -0.1])
+    def test_fit_rejects_non_positive_policy_beta(self, bad_beta):
         quintuples = make_toy_quintuples(reward=1.0)
         q0 = np.zeros((1, 2))
         p0 = np.array([0.25, 0.75, 0.5])
 
-        with pytest.raises(ValueError, match="non-negative"):
-            sarsa.fit(quintuples, q0, p0, policy_beta=-0.1)
+        with pytest.raises(ValueError, match="policy_beta.*EPS"):
+            sarsa.fit(quintuples, q0, p0, policy_beta=bad_beta)
 
     def test_fit_accepts_static_sarsa_edge_values(self, monkeypatch):
         quintuples = make_toy_quintuples(reward=1.0)
@@ -678,19 +780,24 @@ class TestSarsaFitOptimization:
             quintuples,
             q0,
             p0,
-            static_params=[1.0, 0.0, 1.0 - sarsa.EPS],
+            static_params=[1.0 - sarsa.EPS, sarsa.EPS, 1.0 - sarsa.EPS],
         )
 
-        assert np.allclose(params, np.array([1.0, 0.0, 1.0 - sarsa.EPS]))
+        assert np.allclose(
+            params, np.array([1.0 - sarsa.EPS, sarsa.EPS, 1.0 - sarsa.EPS])
+        )
         assert np.isfinite(loss)
 
     @pytest.mark.parametrize(
         "static_params",
         [
             [1.5, None, None],
+            [1.0, None, None],
             [0.0, None, None],
+            [None, 0.0, None],
             [None, -0.1, None],
             [None, 25.0, None],
+            [None, None, 0.0],
             [None, None, 1.0],
         ],
     )
@@ -736,6 +843,63 @@ class TestSarsaFitOptimization:
             params, _, _, _ = sarsa.fit(quintuples, q0, p0)
 
         assert params[sarsa.ParamIndex.gamma] == pytest.approx(1.0 - sarsa.EPS)
+
+    def test_fit_warns_when_optimizer_fails_to_converge(self, monkeypatch):
+        quintuples = make_toy_quintuples(reward=1.0)
+        q0 = np.zeros((1, 2))
+        p0 = np.array([0.25, 0.75, 0.5])
+
+        def fake_minimize(fun, x0, args, bounds, method):
+            return SimpleNamespace(
+                x=np.array(x0, copy=True),
+                fun=0.5,
+                success=False,
+                message="ABNORMAL_TERMINATION_IN_LNSRCH",
+            )
+
+        monkeypatch.setattr(sarsa.optimize, "minimize", fake_minimize)
+
+        with pytest.warns(
+            RuntimeWarning, match="Optimizer did not converge.*ABNORMAL"
+        ):
+            sarsa.fit(quintuples, q0, p0)
+
+    def test_fit_rejects_policy_beta_above_max_beta(self):
+        quintuples = make_toy_quintuples(reward=1.0)
+        q0 = np.zeros((1, 2))
+        p0 = np.array([0.25, 0.75, 0.5])
+
+        with pytest.raises(ValueError, match="policy_beta.*MAX_BETA"):
+            sarsa.fit(quintuples, q0, p0, policy_beta=sarsa.MAX_BETA + 1.0)
+
+    @pytest.mark.parametrize(
+        "bad_p0",
+        [
+            np.array([-0.1, 5.0, 0.5]),
+            np.array([0.5, 5.0, 1.0]),
+            np.array([np.nan, 5.0, 0.5]),
+        ],
+    )
+    def test_fit_rejects_invalid_trainable_p0(self, bad_p0):
+        quintuples = make_toy_quintuples(reward=1.0)
+        q0 = np.zeros((1, 2))
+
+        with pytest.raises(ValueError, match=r"p0\["):
+            sarsa.fit(quintuples, q0, bad_p0)
+
+    def test_fit_rejects_inverted_user_param_bounds(self):
+        quintuples = make_toy_quintuples(reward=np.nan)
+        q0 = np.zeros((1, 2))
+        p0 = sarsa.concat_params(np.array([0.5, 5.0, 0.5]), np.array([1.5]))
+
+        with pytest.raises(ValueError, match="lower bound.*exceeds upper bound"):
+            sarsa.fit(
+                quintuples,
+                q0,
+                p0,
+                transition_reward_func=toy_transition_reward,
+                user_param_bounds=[(2.0, 1.0)],
+            )
 
 
 class TestSarsaFitCompatibility:
